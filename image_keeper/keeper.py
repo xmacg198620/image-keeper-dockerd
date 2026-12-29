@@ -35,12 +35,14 @@ def lookup_name(image):
     return image if ":" in last else image + ":latest"
 
 
-def compose_files(compose_dir):
+def compose_files(compose_dir, errors=None):
     """compose.yaml, docker-compose.yml, compose.override.yaml and so on, up to COMPOSE_DEPTH folders
-    deep. Hidden folders and folders of packages are skipped."""
+    deep. Hidden folders and folders of packages are skipped. Folders that cannot be read are
+    collected in errors (when given) instead of being skipped silently."""
     found = []
     base = compose_dir.rstrip(os.sep).count(os.sep)
-    for root, dirs, files in os.walk(compose_dir, followlinks=False):
+    for root, dirs, files in os.walk(compose_dir, onerror=errors.append if errors is not None else None,
+                                     followlinks=False):
         if root.rstrip(os.sep).count(os.sep) - base >= COMPOSE_DEPTH:
             dirs[:] = []
         else:
@@ -75,6 +77,7 @@ class Keeper:
         self.api_ok = False             # the last list of images came from the API
         self.api_failing_since = None
         self.compose_ok = False
+        self.compose_complete = True    # every compose file could be read on the last pass
         self._told_no_compose = False
         self.last_pass = 0.0
         self.last_duration = 0.0
@@ -92,11 +95,19 @@ class Keeper:
         """Local images that are needed: named in a compose file, used by a container, or in KEEP_IMAGES."""
         names = []
         self.compose_ok = os.path.isdir(self.cfg.compose_dir)
+        self.compose_complete = True
         if self.compose_ok:
-            for path in compose_files(self.cfg.compose_dir):
+            errors = []
+            paths = compose_files(self.cfg.compose_dir, errors)
+            for exc in errors:
+                log.warning("can't read %s: %s", exc.filename or self.cfg.compose_dir, exc)
+            self.compose_complete = not errors
+            for path in paths:
                 try:
                     names += images_in(path)
                 except OSError as exc:
+                    # the list is incomplete from here on: run_once must not delete copies on it
+                    self.compose_complete = False
                     log.warning("can't read %s: %s", path, exc)
         names += list(container_images) + list(self.cfg.keep_images)
         images = set()
@@ -273,8 +284,10 @@ class Keeper:
                                                  f"✅ Файл копии {image} снова принадлежит одному образу."))
 
         # An empty list more likely means the compose files are being rewritten or the folder is not
-        # mounted right now than that no image is needed any more, so then nothing is deleted.
-        if wanted:
+        # mounted right now than that no image is needed any more, so then nothing is deleted. The
+        # same holds when a compose file or folder could not be read: the list is incomplete, and
+        # an image missing from it may only be missing because its file was unreadable.
+        if wanted and self.compose_complete:
             keep = {copy_name(i) for i in wanted}
             for path in glob.glob(os.path.join(self.cfg.keep_dir, "*.tar.zst")):
                 name = os.path.basename(path)[: -len(".tar.zst")]
@@ -284,6 +297,8 @@ class Keeper:
                     self._remove(path[: -len(".tar.zst")] + ".name")
                     log.info("copy removed, this image is not needed any more: %s", name)
             self.n.forget(keep)
+        elif wanted:
+            log.info("some compose files could not be read: old copies are left as they are")
         else:
             log.info("no needed images match KEEP_REGEX: old copies are left as they are")
 
