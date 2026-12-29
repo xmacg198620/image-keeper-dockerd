@@ -369,6 +369,25 @@ class TestSave(Base):
         self.keeper.run_once()
         self.assertTrue(os.path.exists(self.copy("localhost/web:1") + ".tar.zst"))
 
+    def test_old_copies_are_kept_when_a_compose_file_cannot_be_read(self):
+        self.docker.images = {"localhost/web:1": "w1", "localhost/api:1": "a1"}
+        self.unit("web", "localhost/web:1")
+        self.unit("api", "localhost/api:1")
+        self.keeper.run_once()
+        # the api compose file is still there but unreadable (a broken link here; a folder being
+        # rewritten or a mount hiccup looks the same): its image must not count as "not needed"
+        path = os.path.join(self.stacks, "api", "compose.yaml")
+        os.remove(path)
+        os.symlink(os.path.join(self.tmp, "gone"), path)
+        self.keeper.run_once()
+        self.assertTrue(os.path.exists(self.copy("localhost/api:1") + ".tar.zst"))
+        self.assertTrue(os.path.exists(self.copy("localhost/api:1") + ".id"))
+        self.assertTrue(os.path.exists(self.copy("localhost/api:1") + ".name"))
+        # once every compose file reads again, a really unneeded copy goes as before
+        self.drop("api")
+        self.keeper.run_once()
+        self.assertFalse(os.path.exists(self.copy("localhost/api:1") + ".tar.zst"))
+
     def test_leftovers_of_a_killed_run_are_removed(self):
         os.makedirs(self.keep)
         leftover = self.copy("localhost/web:1") + ".tmp.tar.zst"
